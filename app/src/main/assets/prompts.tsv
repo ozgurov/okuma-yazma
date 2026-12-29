@@ -1,12 +1,12 @@
-home	Hoş geldin. Başlamak için büyük düğmeye dokun.
+home	Hoş geldin Sadiye. Başlamak için sarı düğmeye dokun.
 listen	Harfi dinle. Sonra ileri okuna dokun.
 choose	Kelimeyi dinle ve onu gösteren karta dokun.
 trace	Harfi parmağınla yaz. Sonra ileri okuna dokun.
 speak	Kelimeyi dinle. Mikrofonu aç ve kelimeyi söyle. Ok ile bu etkinliği geçebilirsin.
 sentence	Cümleyi dinle. Sonra kelimelere doğru sırayla dokun.
-complete	Dersi tamamladın.
-retry	Bir daha dene.
-correct	Doğru. Devam edebilirsin.
+complete	Harikasın Sadiye! Bir dersi daha tamamladın.
+retry	Birlikte tekrar deneyelim.
+correct	Doğru Sadiye! Devam edebilirsin.
 unavailable	Konuşma tanıma şu anda kullanılamıyor. Ok ile devam edebilirsin.
 heard	Kelimeyi duydum. Devam edebilirsin.
 listening	Dinliyorum.
@@ -18,3 +18,4 @@ join	Parçaları sırayla seç.
 name	Harfin adı.
 resume	Kaldığın yerden devam etmek için büyük düğmeye dokun.
 review	Tekrar etmek istediğin harfe dokun.
+greeting	Merhaba Sadiye! Biz Maya ve Linda. Birlikte okuyalım mı?

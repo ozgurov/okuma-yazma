@@ -40,6 +40,13 @@ class LessonAudio(private val context: Context) : AutoCloseable {
         tts.setSpeechRate(0.8f)
     }
 
+    fun explain(words: String): Boolean {
+        if (!offlineVoiceReady) return false
+        stopListening()
+        stopPlayback()
+        return tts.speak(words, TextToSpeech.QUEUE_FLUSH, null, "instruction") == TextToSpeech.SUCCESS
+    }
+
     fun play(key: String, fallback: String) {
         stopListening()
         stopPlayback()
@@ -59,15 +66,6 @@ class LessonAudio(private val context: Context) : AutoCloseable {
         }
     }
 
-    fun speakText(text: String, backupRecording: String): Boolean {
-        stopListening()
-        stopPlayback()
-        if (offlineVoiceReady &&
-            tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "dynamic") == TextToSpeech.SUCCESS
-        ) return true
-        play(backupRecording, "")
-        return false
-    }
 
     private fun stopPlayback() {
         player?.release()

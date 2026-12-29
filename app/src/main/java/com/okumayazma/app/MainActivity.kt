@@ -1,5 +1,14 @@
 package com.okumayazma.app
 
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.foundation.clickable
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
@@ -9,10 +18,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -21,11 +28,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
@@ -36,8 +40,8 @@ import androidx.compose.ui.unit.sp
 import java.text.Normalizer
 
 private val Ink = Color(0xFF153936)
-private val Paper = Color(0xFFF8F4E9)
-private val Accent = Color(0xFF13685D)
+private val Paper = Color(0xFFF3F8FF)
+private val Accent = Color(0xFF006D65)
 private val Palette = lightColorScheme(
     primary = Accent,
     background = Paper,
@@ -54,14 +58,18 @@ class MainActivity : ComponentActivity() {
         val content = LessonContent(this)
         audio = LessonAudio(applicationContext)
         val progress = getSharedPreferences("progress", MODE_PRIVATE)
+        val initial = Progress.restore(content.lessons) { progress.getInt(it, 0) }
         setContent {
             MaterialTheme(colorScheme = Palette) {
                 Surface(Modifier.fillMaxSize()) {
                     School(
                         content, audio,
-                        progress.getInt("completed", 0).coerceIn(0, content.lessons.size),
-                        progress.getInt("step", 0).coerceAtLeast(0),
-                        { count, step -> progress.edit().putInt("completed", count).putInt("step", step).apply() },
+                        initial,
+                        { state ->
+                            val editor = progress.edit()
+                            state.fields().forEach { (key, value) -> editor.putInt(key, value) }
+                            editor.apply()
+                        },
                         { checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED },
                     )
                 }
@@ -80,49 +88,32 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Step(val prompt: String, val title: String) {
-    Listen("listen", "Dinle"),
-    Picture("choose", "Resmi seç"),
-    Trace("trace", "Parmağınla yaz"),
-    Join("join", "Heceleri birleştir"),
-    Speak("speak", "Söyle"),
-    Sentence("sentence", "Cümleyi kur"),
-    Done("complete", "Ders tamamlandı"),
-}
-
 @Composable
 private fun School(
     content: LessonContent,
     audio: LessonAudio,
-    savedCompleted: Int,
-    savedStep: Int,
-    saveProgress: (Int, Int) -> Unit,
+    initial: Progress,
+    saveProgress: (Progress) -> Unit,
     microphoneAllowed: () -> Boolean,
 ) {
-    var completed by rememberSaveable { mutableIntStateOf(savedCompleted) }
-    var checkpoint by rememberSaveable { mutableIntStateOf(savedStep) }
+    var progressState by remember { mutableStateOf(initial) }
+    val completed = progressState.completed
+    val checkpoint = progressState.step
+    fun persist(value: Progress) {
+        if (value == progressState) return
+        progressState = value
+        saveProgress(value)
+    }
     var selected by rememberSaveable { mutableIntStateOf(-1) }
     var stepIndex by rememberSaveable { mutableIntStateOf(0) }
     var reviewing by rememberSaveable { mutableStateOf(false) }
     val lesson = content.lessons.getOrNull(selected)
-    val steps = remember(lesson) {
-        buildList {
-            val hasLetter = !lesson?.letter.isNullOrEmpty()
-            if (hasLetter) add(Step.Listen)
-            add(Step.Picture)
-            if (hasLetter) add(Step.Trace)
-            if ((lesson?.syllables?.size ?: 0) > 1) add(Step.Join)
-            if (lesson?.letter != "ğ") add(Step.Speak)
-            if (!lesson?.sentence.isNullOrBlank()) add(Step.Sentence)
-            add(Step.Done)
-        }
-    }
+    val steps = remember(lesson) { lesson?.plan() ?: listOf(Step.Done) }
     val step = steps[stepIndex.coerceIn(steps.indices)]
     val allDone = completed == content.lessons.size
     val prompt = when {
         reviewing -> "review"
-        lesson == null -> if (allDone) "finished" else if (completed > 0) "resume" else "home"
-        step == Step.Picture && lesson.index == 0 -> "choose_letter"
+        lesson == null -> if (allDone) "finished" else if (completed > 0 || checkpoint > 0) "resume" else "home"
         else -> step.prompt
     }
 
@@ -141,14 +132,8 @@ private fun School(
     }
     fun next() {
         audio.pause()
-        if (steps.getOrNull(stepIndex + 1) == Step.Done && selected == completed) {
-            completed++
-            checkpoint = 0
-            saveProgress(completed, checkpoint)
-        } else if (selected == completed && stepIndex + 1 < steps.size) {
-            checkpoint = stepIndex + 1
-            saveProgress(completed, checkpoint)
-        }
+        if (stepIndex !in 0 until steps.lastIndex || steps[stepIndex] != step) return
+        persist(progressState.advance(selected, stepIndex, steps))
         stepIndex++
     }
 
@@ -157,13 +142,24 @@ private fun School(
         else {
             audio.pause()
             stepIndex--
-            if (selected == completed) {
-                checkpoint = stepIndex
-                saveProgress(completed, checkpoint)
-            }
         }
     }
-    LaunchedEffect(lesson?.index, step, reviewing) { playPrompt(prompt) }
+    fun instruction() {
+        val words = when (step) {
+            Step.Upper -> "Bu büyük ${lesson?.name}. Sesi dinlemek için harfe dokun."
+            Step.Lower -> "Bu küçük ${lesson?.name}. Sesi dinlemek için harfe dokun."
+            Step.FindUpper, Step.FindLower -> "Yukarıdaki harfin aynısına dokun."
+            Step.DrawUpper, Step.DrawLower -> "Önce kalemi izle. Sonra sarı noktayı parmağınla takip et."
+            Step.RepeatUpper, Step.RepeatLower -> "Şimdi sen yaz. Sarı noktadan başla."
+            Step.Together -> "Aynı harfin büyüğü ve küçüğü. İkisine de dokun."
+            Step.Pair -> "Bu harfin küçüğünü bul."
+            Step.Reverse -> "Bu harfin büyüğünü bul."
+            else -> null
+        }
+        if (lesson != null && words != null && audio.explain(words)) return
+        playPrompt(prompt)
+    }
+    LaunchedEffect(lesson?.index, step, reviewing) { instruction() }
 
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 20.dp)) {
         Row(
@@ -174,19 +170,23 @@ private fun School(
             if (lesson != null || reviewing) {
                 Control("⌂", "Ana ekran", ::home)
             } else {
-                Text("Okuma Yazma", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text("Sadiye’nin Patileri", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
             }
-            Control("♪", "Yönergeyi dinle") { playPrompt(prompt) }
+            Control("♪", "Yönergeyi dinle") { instruction() }
         }
         if (lesson != null) {
+            val progress by animateFloatAsState(
+                stepIndex.toFloat() / steps.lastIndex, tween(420), label = "Ders ilerlemesi"
+            )
             LinearProgressIndicator(
-                progress = { (stepIndex + 1f) / steps.size },
-                modifier = Modifier.fillMaxWidth(),
+                progress = { progress },
+                modifier = Modifier.fillMaxWidth().height(12.dp).clip(CircleShape),
                 trackColor = Palette.secondaryContainer,
             )
         }
+        val scroll = key(selected, reviewing, step) { rememberScrollState() }
         Column(
-            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 24.dp),
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll).padding(vertical = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
@@ -204,48 +204,85 @@ private fun School(
                     }
                 }
                 lesson == null -> {
-                    val upcoming = content.lessons.getOrNull(completed)
-                    val mark = upcoming?.let { it.letter.ifEmpty { it.pictures.first() } } ?: "✓"
-                    Text(mark, fontSize = 112.sp, lineHeight = 130.sp)
-                    Text(
-                        when {
-                            allDone -> "Tüm dersler tamamlandı"
-                            completed == 0 -> "İlk ders"
-                            else -> "Sıradaki ders"
-                        },
-                        style = MaterialTheme.typography.headlineMedium,
-                    )
-                    Text("$completed / ${content.lessons.size} ders", style = MaterialTheme.typography.bodyLarge)
-                    if (!allDone) {
-                        MainButton("▶", if (completed == 0) "Başla" else "Devam et") { open(completed) }
+                    var greeting by remember { mutableIntStateOf(0) }
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
+                            .background(Color.White).clickable(onClickLabel = "Selamlamayı dinle") {
+                                greeting++
+                                playPrompt("greeting")
+                            }.padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        key(greeting) { Pop { Cats(126) } }
+                        Column(Modifier.weight(1f)) {
+                            Text("Merhaba Sadiye!", fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold)
+                            Text("♪  Maya ve Linda", color = Accent, fontSize = 16.sp)
+                        }
                     }
-                    if (completed > 0) {
-                        MainButton("↻", "Dersleri tekrar et", filled = allDone) { reviewing = true }
-                    }
+                    Journey(content.lessons, completed, checkpoint, ::open) { reviewing = true }
                 }
                 else -> key(lesson.index, step) {
-                    val title = if (step == Step.Picture && lesson.index == 0) "Harfi seç" else step.title
+                    val title = step.title
                     Text(title, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
                     when (step) {
-                        Step.Listen -> {
-                            Text("${lesson.upper} ${lesson.letter}", fontSize = 82.sp, lineHeight = 100.sp)
-                            MainButton("♪", if (lesson.soundInWord) "Kelimedeki sesi dinle" else "Harf sesini dinle") {
+                        Step.Upper, Step.Lower -> {
+                            val symbol = if (step == Step.Upper) lesson.upper else lesson.letter
+                            var listened by rememberSaveable { mutableStateOf(false) }
+                            fun hear() {
                                 audio.play(lesson.recording("sound"), if (lesson.soundInWord) lesson.word else lesson.letter)
+                                listened = true
+                            }
+                            LetterModel(symbol, Modifier.size(190.dp).background(Color.White, RoundedCornerShape(28.dp))
+                                .clickable(onClickLabel = "Dinle") { hear() })
+                            MainButton("♪", if (lesson.soundInWord) "Kelimedeki sesi dinle" else "Harf sesini dinle") {
+                                hear()
                             }
                             MainButton("♪", "Harf adını dinle", filled = false) {
                                 audio.play(lesson.recording("name"), lesson.name)
+                                listened = true
                             }
-                            NextButton(::next)
+                            NextButton(::next, listened)
                         }
+                        Step.Together -> {
+                            var heard by rememberSaveable { mutableIntStateOf(0) }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                listOf(lesson.upper, lesson.letter).forEachIndexed { index, letter ->
+                                    val bit = 1 shl index
+                                    val touched = heard and bit != 0
+                                    Column(
+                                        Modifier.weight(1f).clip(RoundedCornerShape(20.dp))
+                                            .background(if (touched) Color(0xFFB3F3D4) else Color.White)
+                                            .clickable {
+                                                heard = heard or bit
+                                                audio.play(lesson.recording("sound"), lesson.letter)
+                                            }.padding(vertical = 12.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                    ) {
+                                        Text(if (index == 0) "Büyük" else "Küçük", fontSize = 20.sp)
+                                        LetterModel(letter, Modifier.fillMaxWidth().height(168.dp))
+                                        Text(if (touched) "✓" else "♪", fontSize = 28.sp, color = Accent)
+                                    }
+                                }
+                            }
+                            NextButton(::next, heard == 3)
+                        }
+                        Step.FindUpper, Step.FindLower, Step.Pair, Step.Reverse ->
+                            MatchLetter(lesson, step, content.lessons, ::playPrompt, ::next)
+                        Step.DrawUpper, Step.DrawLower, Step.RepeatUpper, Step.RepeatLower ->
+                            Writing(
+                                if (step == Step.DrawUpper || step == Step.RepeatUpper) lesson.upper else lesson.letter,
+                                step == Step.RepeatUpper || step == Step.RepeatLower,
+                                progressState.takeIf { selected == completed && stepIndex == checkpoint },
+                                { part, point -> persist(progressState.trace(lesson.index, steps.indexOf(step), part, point)) },
+                                { playPrompt("correct") }, ::next,
+                            )
                         Step.Picture -> {
-                            val first = lesson.index == 0
-                            MainButton("♪", if (first) "Sesi dinle" else "Kelimeyi dinle") {
-                                val part = if (first) "sound" else "word"
-                                audio.play(lesson.recording(part), lesson.word)
+                            MainButton("♪", "Kelimeyi dinle") {
+                                audio.play(lesson.recording("word"), lesson.word)
                             }
                             PictureChoices(lesson, ::playPrompt, ::next)
                         }
-                        Step.Trace -> TraceLetter(lesson, ::playPrompt, ::next)
                         Step.Join -> {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 lesson.syllables.forEachIndexed { index, syllable ->
@@ -259,14 +296,20 @@ private fun School(
                         Step.Speak -> SpeakWord(lesson, audio, microphoneAllowed, ::playPrompt, ::next)
                         Step.Sentence -> {
                             MainButton("♪", "Cümleyi dinle") {
-                                audio.speakText(lesson.sentence, lesson.recording("sentence"))
+                                audio.play(lesson.recording("sentence"), lesson.sentence)
                             }
                             OrderedChoices(lesson.sentence.trimEnd('.').split(' '), ::playPrompt, ::next)
                         }
                         Step.Done -> {
-                            Text("✓", fontSize = 96.sp, lineHeight = 112.sp, color = Accent)
+                            Pop {
+                                Cats(220)
+                            }
+                            Text("Harikasın Sadiye!", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                            Text("$completed / ${content.lessons.size} ders tamamlandı", fontSize = 20.sp)
+                            Text("★ ${completed * 10} puan", color = Accent, fontWeight = FontWeight.Bold, fontSize = 24.sp)
+                            MainButton("↻", "Aynı dersi tekrarla", filled = false) { open(selected) }
                             if (selected + 1 < content.lessons.size && selected + 1 <= completed) {
-                                NextButton({ open(selected + 1) })
+                                MainButton("→", "Sonraki ders") { open(selected + 1) }
                             }
                             MainButton("⌂", "Ana ekran", filled = false, onClick = ::home)
                         }
@@ -279,7 +322,7 @@ private fun School(
 
 @Composable
 private fun PictureChoices(lesson: Lesson, prompt: (String) -> Unit, next: () -> Unit) {
-    val items = if (lesson.index == 0) listOf("e", "○", "△") else lesson.pictures
+    val items = lesson.pictures
     val choices = remember { items.indices.shuffled() }
     var selection by rememberSaveable { mutableIntStateOf(-1) }
     Row(
@@ -292,14 +335,24 @@ private fun PictureChoices(lesson: Lesson, prompt: (String) -> Unit, next: () ->
                     selection = index
                     prompt(if (index == 0) "correct" else "retry")
                 },
-                modifier = Modifier.weight(1f).heightIn(min = 76.dp),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = when {
+                        selection != index -> Color.White
+                        index == 0 -> Color(0xFFB3F3D4)
+                        else -> Color(0xFFFFDEBD)
+                    },
+                    contentColor = Ink,
+                ),
+                shape = RoundedCornerShape(22.dp),
+                modifier = Modifier.weight(1f).heightIn(min = 96.dp)
+                    .border(2.dp, if (selection == index) Ink else Palette.secondaryContainer, RoundedCornerShape(22.dp)),
                 contentPadding = PaddingValues(4.dp),
             ) {
                 Picture(items[index])
             }
         }
     }
-    if (selection >= 0) Text(if (selection == 0) "✓  ${lesson.word}" else "↻ Tekrar dene")
+    if (selection >= 0) key(selection) { Feedback(selection == 0, lesson.word) }
     NextButton(next, enabled = selection == 0)
 }
 
@@ -332,49 +385,13 @@ private fun Picture(symbol: String) {
 }
 
 @Composable
-private fun TraceLetter(lesson: Lesson, prompt: (String) -> Unit, next: () -> Unit) {
-    val marks = remember { mutableStateListOf<Pair<Offset, Offset>>() }
-    var large by rememberSaveable { mutableStateOf(false) }
-    var length by remember { mutableFloatStateOf(0f) }
-    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Control(lesson.letter, "Küçük harf") { large = false; marks.clear(); length = 0f }
-        Control(lesson.upper, "Büyük harf") { large = true; marks.clear(); length = 0f }
-        Control("↻", "Çizimi sil") { marks.clear(); length = 0f }
-    }
-    Box(
-        Modifier.fillMaxWidth().height(245.dp)
-            .border(2.dp, Palette.secondaryContainer, MaterialTheme.shapes.large),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            if (large) lesson.upper else lesson.letter,
-            fontSize = 164.sp,
-            lineHeight = 210.sp,
-            color = Accent.copy(alpha = 0.24f),
-        )
-        Canvas(
-            Modifier.matchParentSize().semantics { contentDescription = "Harf çizme alanı" }
-                .pointerInput(lesson.index, large) {
-                    detectDragGestures { change, delta ->
-                        val start = change.position - delta
-                        marks.add(start to change.position)
-                        length += delta.getDistance() / density
-                        change.consume()
-                    }
-                },
-        ) {
-            marks.forEach { (from, to) -> drawLine(Accent, from, to, 7.dp.toPx(), StrokeCap.Round) }
-        }
-    }
-    NextButton({ if (length >= 32f) next() else prompt("draw_first") })
-}
-
-@Composable
 private fun OrderedChoices(parts: List<String>, prompt: (String) -> Unit, next: () -> Unit) {
     val shuffled = remember {
         parts.indices.shuffled().let { if (it == parts.indices.toList()) it.reversed() else it }
     }
-    var count by rememberSaveable { mutableIntStateOf(0) }
+    var retry by remember { mutableStateOf(false) }
+    var used by rememberSaveable { mutableStateOf(intArrayOf()) }
+    val count = used.size
     Text(
         parts.take(count).joinToString(" ").ifBlank { "·  ·  ·" },
         style = MaterialTheme.typography.headlineMedium,
@@ -383,12 +400,16 @@ private fun OrderedChoices(parts: List<String>, prompt: (String) -> Unit, next: 
         shuffled.forEach { index ->
             FilledTonalButton(
                 onClick = {
-                    if (parts[count] == parts[index]) {
-                        count++
-                        if (count == parts.size) prompt("correct")
-                    } else prompt("retry")
+                    if (index !in used && parts.getOrNull(used.size) == parts[index]) {
+                        retry = false
+                        used += index
+                        if (used.size == parts.size) prompt("correct")
+                    } else {
+                        retry = true
+                        prompt("retry")
+                    }
                 },
-                enabled = index >= count,
+                enabled = index !in used,
                 modifier = Modifier.weight(1f).heightIn(min = 64.dp),
                 contentPadding = PaddingValues(4.dp),
             ) {
@@ -396,6 +417,7 @@ private fun OrderedChoices(parts: List<String>, prompt: (String) -> Unit, next: 
             }
         }
     }
+    if (retry || count == parts.size) Feedback(!retry)
     NextButton(next, enabled = count == parts.size)
 }
 
@@ -481,4 +503,156 @@ private fun NextButton(next: () -> Unit, enabled: Boolean = true) {
         modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp),
         enabled = enabled,
     ) { Text("→   Devam", fontSize = 20.sp) }
+}
+
+@Composable
+private fun Pop(content: @Composable () -> Unit) {
+    val size = remember { Animatable(0.72f) }
+    LaunchedEffect(Unit) {
+        size.animateTo(1f, spring(dampingRatio = 0.45f, stiffness = 380f))
+    }
+    Box(Modifier.scale(size.value)) { content() }
+}
+
+@Composable
+private fun Feedback(correct: Boolean, word: String = "") {
+    Pop {
+        Text(
+            if (correct) "✓  Doğru Sadiye!  $word" else "↻  Birlikte tekrar deneyelim",
+            Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                .background(if (correct) Color(0xFFB3F3D4) else Color(0xFFFFDEBD), CircleShape)
+                .padding(horizontal = 24.dp, vertical = 12.dp),
+            color = Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold,
+        )
+    }
+}
+
+@Composable
+private fun Journey(lessons: List<Lesson>, completed: Int, checkpoint: Int, open: (Int) -> Unit, review: () -> Unit) {
+    val current = lessons.getOrNull(completed)
+    val gold = Color(0xFFFFD466)
+    Column(
+        Modifier.fillMaxWidth().background(Color(0xFF253B71), RoundedCornerShape(28.dp)).padding(20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("$completed / ${lessons.size} ders", color = Color.White, fontSize = 18.sp)
+            Text("★ ${completed * 10} puan", color = gold, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        }
+        LinearProgressIndicator(
+            progress = { (completed + checkpoint.toFloat() / (current?.plan()?.lastIndex ?: 1)) / lessons.size },
+            modifier = Modifier.fillMaxWidth().height(10.dp).clip(CircleShape),
+            color = gold, trackColor = Color(0xFF526799),
+        )
+        if (current == null) {
+            Text("🏆  Tüm dersler tamamlandı", color = Color.White, fontSize = 22.sp)
+        } else {
+            val plan = current.plan()
+            Text("Ders ${completed + 1}  •  Adım ${checkpoint + 1} / ${plan.lastIndex}",
+                color = Color.White, fontSize = 18.sp)
+            if (checkpoint > 0) Text(plan[checkpoint].title, color = gold, fontSize = 18.sp)
+            Pop {
+                Text(
+                    if (current.letter.isEmpty()) current.pictures.first() else "${current.upper} ${current.letter}",
+                    fontSize = 64.sp, lineHeight = 80.sp, color = Color.White, fontWeight = FontWeight.Bold,
+                )
+            }
+            Button(
+                onClick = { open(completed) },
+                colors = ButtonDefaults.buttonColors(containerColor = gold, contentColor = Ink),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 62.dp),
+            ) {
+                Text(if (completed == 0 && checkpoint == 0) "▶  Başla" else "▶  Devam et",
+                    fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+
+    if (completed > 0) {
+        MainButton("↻", "Dersleri tekrar et", filled = current == null, onClick = review)
+    }
+    Text("Ders yolum", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+    val start = (completed - 1).coerceIn(0, (lessons.size - 5).coerceAtLeast(0))
+    val path = lessons.drop(start).take(5)
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        path.forEachIndexed { position, item ->
+            val active = item.index == completed
+            val done = item.index < completed
+            val shift = listOf(0, 42, 0, -42, 0)[position]
+            val label = item.upper.ifEmpty { item.pictures.first() }
+            val tone = when {
+                active -> gold
+                done -> Accent
+                else -> Color(0xFFDFE7F4)
+            }
+            Button(
+                onClick = { open(item.index) }, enabled = done || active,
+                modifier = Modifier.offset(x = shift.dp).size(width = 112.dp, height = 64.dp)
+                    .semantics { contentDescription = "${item.index + 1}. ders, ${item.name.ifEmpty { item.word }}" },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = tone, contentColor = if (done) Color.White else Ink,
+                    disabledContainerColor = tone, disabledContentColor = Color(0xFF52617A),
+                ),
+                elevation = ButtonDefaults.buttonElevation(defaultElevation = 4.dp),
+                contentPadding = PaddingValues(4.dp),
+            ) {
+                Text(when {
+                    done -> "✓ $label"
+                    active -> "▶ $label"
+                    else -> label
+                }, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+            }
+            if (position < path.lastIndex) {
+                Box(Modifier.offset(x = (if (position < 2) 21 else -21).dp)
+                    .size(7.dp, 14.dp).background(if (done) Accent else Color(0xFFC2CEE2)))
+            }
+        }
+    }
+}
+
+@Composable
+private fun Cats(width: Int) {
+    Image(
+        painterResource(R.drawable.maya_linda),
+        contentDescription = "Maya ve pati kaldıran Linda",
+        modifier = Modifier.width(width.dp).aspectRatio(1.2f),
+    )
+}
+
+@Composable
+private fun MatchLetter(lesson: Lesson, step: Step, lessons: List<Lesson>, prompt: (String) -> Unit, next: () -> Unit) {
+    val example = if (step == Step.FindUpper || step == Step.Pair) lesson.upper else lesson.letter
+    val upper = step == Step.FindUpper || step == Step.Reverse
+    val pair = step == Step.Pair || step == Step.Reverse
+    fun symbol(item: Lesson) = if (upper) item.upper else item.letter
+    val target = symbol(lesson)
+    val choices = rememberSaveable {
+        val others = lessons.filter { it.letter.isNotEmpty() && it != lesson }
+        val pool = others.take(lesson.index).takeLast(6).ifEmpty { others.take(4) }
+        (pool.shuffled().take(if (pair) 2 else 1).map(::symbol) + target).shuffled().toTypedArray()
+    }
+    var picked by rememberSaveable { mutableStateOf("") }
+    val correct = picked == target
+    val reveal = pair && picked.isNotEmpty() && !correct
+    Row(horizontalArrangement = Arrangement.Center) {
+        LetterModel(example, Modifier.size(128.dp))
+        if (pair && (correct || reveal)) LetterModel(target, Modifier.size(128.dp))
+    }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        choices.forEach { item ->
+            val tint = when {
+                picked != item -> Color.White
+                correct -> Color(0xFFB3F3D4)
+                else -> Color(0xFFFFDEBD)
+            }
+            LetterModel(item, Modifier.weight(1f).height(120.dp).clip(RoundedCornerShape(20.dp))
+                .background(tint).clickable(enabled = !correct) {
+                    picked = item
+                    prompt(if (item == target) "correct" else "retry")
+                })
+        }
+    }
+    if (picked.isNotEmpty()) Feedback(correct)
+    NextButton(next, correct)
 }
