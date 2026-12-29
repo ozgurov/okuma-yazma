@@ -1,0 +1,4 @@
+Noto Emoji PNG assets, version 2.051
+Copyright Google LLC
+Source: https://github.com/googlefonts/noto-emoji/tree/v2.051/png/128
+License: Apache License, Version 2.0 (LICENSE.txt)
